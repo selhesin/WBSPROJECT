@@ -108,9 +108,9 @@ def init_db():
                         donem,
                         str(r["id"]),
                         str(r["gorev"]),
-                        int(r["sure"]),
+                        int(r["sure"] if pd.notna(r["sure"]) else 0),
                         str(r.get("oncul", "") or ""),
-                        int(r.get("ilerleme", 0)),
+                        int(r["ilerleme"] if "ilerleme" in r and pd.notna(r["ilerleme"]) else 0),
                         "Atanmadı",
                         "-",
                         "",
@@ -207,7 +207,7 @@ def get_tasks_df(firma_kod: str, donem: str) -> pd.DataFrame:
     conn = get_conn()
     df = pd.read_sql_query(
         """
-        SELECT id, firma_kod, donem, task_id AS id_kod, gorev, sure, oncul,
+        SELECT id AS pk_id, firma_kod, donem, task_id AS id, gorev, sure, oncul,
                ilerleme, sorumlu, son_guncelleyen, not_alani, son_ek_dosya
         FROM tasks
         WHERE firma_kod = ? AND donem = ?
@@ -217,8 +217,6 @@ def get_tasks_df(firma_kod: str, donem: str) -> pd.DataFrame:
         params=(firma_kod, donem),
     )
     conn.close()
-    if not df.empty:
-        df = df.rename(columns={"id_kod": "id"})
     return df
 
 
@@ -274,8 +272,6 @@ def get_log_df(firma_kod: str | None = None) -> pd.DataFrame:
 init_db()
 
 # --- Oturum Durumu ---
-if "rol" not in st.session_state:
-    st.session_state.rol = "denetci"  # Hızlı test için varsayılan; şifre ile yönetici ekranı korunur
 if "aktif_firma" not in st.session_state:
     st.session_state.aktif_firma = "firma_a"
 if "denetci_acik" not in st.session_state:
@@ -424,9 +420,6 @@ if ekran_secimi == "Firma / Çalışan Paneli":
     # --- SEKMELİ GÖREV KARTLARI ---
     with sekme_gorev:
         st.subheader("Dönem Denetim Adımları ve Veri/Evrak Yükleme")
-        for _, row in df_tasks.iterrows():
-            satir_id = int(row["id_pk"]) if "id_pk" in row else int(row["id"])
-            # SQL sorgusunda sütun adı 'id' (PK) ve 'id' (task_id) çakışmasını önlemek için doğrudan SQLite'tan okuyalım
         conn = get_conn()
         task_rows = conn.execute(
             "SELECT * FROM tasks WHERE firma_kod = ? AND donem = ? ORDER BY id ASC",
@@ -436,13 +429,13 @@ if ekran_secimi == "Firma / Çalışan Paneli":
 
         for trow in task_rows:
             pk_id = int(trow["id"])
-            tid = str(trow["task_id"])
-            g_adi = str(trow["gorev"])
-            m_ilerleme = int(trow["ilerleme"])
-            m_sure = int(trow["sure"])
-            m_sorumlu = str(trow["sorumlu"])
-            m_not = str(trow["not_alani"])
-            m_ek = str(trow["son_ek_dosya"])
+            tid = str(trow["task_id"] or "")
+            g_adi = str(trow["gorev"] or "")
+            m_ilerleme = int(trow["ilerleme"] if trow["ilerleme"] is not None else 0)
+            m_sure = int(trow["sure"] if trow["sure"] is not None else 0)
+            m_sorumlu = str(trow["sorumlu"] or "Atanmadı")
+            m_not = str(trow["not_alani"] or "")
+            m_ek = str(trow["son_ek_dosya"] or "")
 
             ikon = "✅" if m_ilerleme == 100 else ("🔄" if m_ilerleme > 0 else "⏳")
             with st.expander(f"{ikon} {tid} — {g_adi} (%{m_ilerleme}) | Sorumlu: {m_sorumlu}", expanded=False):
