@@ -1,6 +1,7 @@
 from datetime import date, datetime
 import os
 import smtplib
+import sqlite3
 from email import encoders
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
@@ -11,15 +12,133 @@ import plotly.express as px
 import streamlit as st
 from cpm_engine import cpm_hesapla, varsayilan_gorevler
 
-st.set_page_config(page_title="WBSProject - Görev & CPM Yönetimi", layout="wide")
+st.set_page_config(page_title="WBSProject - Denetim & Bulgu Masası", layout="wide")
 
-# Ekip üyelerini buradan kendi isimlerinizle değiştirebilirsiniz
-EKIP_KULLANICILARI = [
-    "Kullanıcı 1",
-    "Kullanıcı 2",
-    "Kullanıcı 3",
-    "Kullanıcı 4",
+DB_PATH = "denetim_sistemi.db"
+UPLOAD_DIR = "yuklenen_evraklar"
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+# Varsayılan firma/kullanıcı profilleri (kendi mükellef/ekip isimlerinle güncelleyebilirsin)
+VARSAYILAN_FIRMALAR = [
+    {"kod": "firma_a", "unvan": "Alfa Tam Tasdik A.Ş.", "donem": "2026-Q4"},
+    {"kod": "firma_b", "unvan": "Beta İmalat ve Tic. Ltd.", "donem": "2026-11"},
+    {"kod": "firma_c", "unvan": "Gamma Dış Ticaret A.Ş.", "donem": "2026-Q4"},
 ]
+
+
+def get_conn():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    conn = get_conn()
+    cur = conn.cursor()
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            firma_kod TEXT NOT NULL,
+            donem TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            gorev TEXT NOT NULL,
+            sure INTEGER NOT NULL,
+            oncul TEXT DEFAULT '',
+            ilerleme INTEGER DEFAULT 0,
+            sorumlu TEXT DEFAULT 'Atanmadı',
+            son_guncelleyen TEXT DEFAULT '-',
+            not_alani TEXT DEFAULT '',
+            son_ek_dosya TEXT DEFAULT ''
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS bulgular (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            firma_kod TEXT NOT NULL,
+            donem TEXT NOT NULL,
+            baslik TEXT NOT NULL,
+            ilgili_adim TEXT NOT NULL,
+            oncelik TEXT NOT NULL,
+            aciklama TEXT NOT NULL,
+            durum TEXT NOT NULL DEFAULT 'Açık',
+            firma_yaniti TEXT DEFAULT '',
+            firma_ek_dosya TEXT DEFAULT '',
+            olusturan TEXT NOT NULL,
+            olusturma_zamani TEXT NOT NULL,
+            guncelleme_zamani TEXT NOT NULL
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS islem_gecmisi (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            zaman TEXT NOT NULL,
+            firma_kod TEXT NOT NULL,
+            kullanici TEXT NOT NULL,
+            hedef_id TEXT NOT NULL,
+            islem TEXT NOT NULL,
+            detay TEXT NOT NULL
+        )
+    """)
+
+    conn.commit()
+
+    # İlk açılışta örnek firmalar için görev şablonlarını oluştur
+    for firma in VARSAYILAN_FIRMALAR:
+        fkod = firma["kod"]
+        donem = firma["donem"]
+        mevcut = cur.execute(
+            "SELECT COUNT(*) AS cnt FROM tasks WHERE firma_kod = ? AND donem = ?",
+            (fkod, donem),
+        ).fetchone()["cnt"]
+        if mevcut == 0:
+            df_v = varsayilan_gorevler()
+            for _, r in df_v.iterrows():
+                cur.execute(
+                    """
+                    INSERT INTO tasks (
+                        firma_kod, donem, task_id, gorev, sure, oncul,
+                        ilerleme, sorumlu, son_guncelleyen, not_alani, son_ek_dosya
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        fkod,
+                        donem,
+                        str(r["id"]),
+                        str(r["gorev"]),
+                        int(r["sure"]),
+                        str(r.get("oncul", "") or ""),
+                        int(r.get("ilerleme", 0)),
+                        "Atanmadı",
+                        "-",
+                        "",
+                        "",
+                    ),
+                )
+    conn.commit()
+    conn.close()
+
+
+def log_ekle(firma_kod: str, kullanici: str, hedef_id: str, islem: str, detay: str):
+    conn = get_conn()
+    conn.execute(
+        """
+        INSERT INTO islem_gecmisi (zaman, firma_kod, kullanici, hedef_id, islem, detay)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            firma_kod,
+            kullanici,
+            hedef_id,
+            islem,
+            detay,
+        ),
+    )
+    conn.commit()
+    conn.close()
 
 
 def gmail_gonder(
@@ -28,13 +147,12 @@ def gmail_gonder(
     ek_dosya_adi: str | None = None,
     ek_dosya_icerik: bytes | None = None,
 ) -> tuple[bool, str]:
-    """Streamlit secrets üzerinden Gmail SMTP ile (isteğe bağlı ekli) e-posta gönderir."""
     try:
         gonderen = st.secrets["EMAIL_SENDER"]
         uygulama_sifresi = st.secrets["EMAIL_PASSWORD"]
         alici = st.secrets["EMAIL_RECEIVER"]
     except Exception:
-        return False, "Gmail ayarları (st.secrets) henüz tanımlanmamış."
+        return False, "Gmail secrets tanımlı değil (yerel/test modunda kayıt alındı)."
 
     try:
         msg = MIMEMultipart()
@@ -48,326 +166,545 @@ def gmail_gonder(
             parca.set_payload(ek_dosya_icerik)
             encoders.encode_base64(parca)
             guvenli_ad = os.path.basename(ek_dosya_adi)
-            parca.add_header(
-                "Content-Disposition",
-                f'attachment; filename="{guvenli_ad}"',
-            )
+            parca.add_header("Content-Disposition", f'attachment; filename="{guvenli_ad}"')
             msg.attach(parca)
 
         with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
             server.login(gonderen, uygulama_sifresi)
             server.sendmail(gonderen, alici, msg.as_string())
 
-        if ek_dosya_adi:
-            return True, f"E-posta ve '{ek_dosya_adi}' eki gönderildi ({alici})."
         return True, f"E-posta gönderildi ({alici})."
     except Exception as e:
         return False, f"E-posta gönderim hatası: {e}"
 
 
-def gecmis_ekle(kullanici: str, gorev_id: str, gorev_adi: str, islem: str, detay: str):
-    """İşlem geçmişine yeni kayıt ekler."""
-    st.session_state.islem_gecmisi.insert(
-        0,
-        {
-            "Zaman": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "Kullanıcı": kullanici,
-            "Görev ID": gorev_id,
-            "Görev": gorev_adi,
-            "İşlem": islem,
-            "Detay": detay,
-        },
+def firma_unvan_bul(firma_kod: str) -> str:
+    for f in VARSAYILAN_FIRMALAR:
+        if f["kod"] == firma_kod:
+            return f["unvan"]
+    return firma_kod
+
+
+def firma_donem_bul(firma_kod: str) -> str:
+    for f in VARSAYILAN_FIRMALAR:
+        if f["kod"] == firma_kod:
+            return f["donem"]
+    return "2026-Q4"
+
+
+def dosya_kaydet(firma_kod: str, donem: str, yuklenen_dosya) -> str:
+    klasor = os.path.join(UPLOAD_DIR, firma_kod, donem)
+    os.makedirs(klasor, exist_ok=True)
+    zaman_etiketi = datetime.now().strftime("%Y%m%d_%H%M%S")
+    temiz_ad = os.path.basename(yuklenen_dosya.name)
+    hedef_yol = os.path.join(klasor, f"{zaman_etiketi}_{temiz_ad}")
+    with open(hedef_yol, "wb") as f:
+        f.write(yuklenen_dosya.getvalue())
+    return hedef_yol
+
+
+def get_tasks_df(firma_kod: str, donem: str) -> pd.DataFrame:
+    conn = get_conn()
+    df = pd.read_sql_query(
+        """
+        SELECT id, firma_kod, donem, task_id AS id_kod, gorev, sure, oncul,
+               ilerleme, sorumlu, son_guncelleyen, not_alani, son_ek_dosya
+        FROM tasks
+        WHERE firma_kod = ? AND donem = ?
+        ORDER BY id ASC
+        """,
+        conn,
+        params=(firma_kod, donem),
     )
+    conn.close()
+    if not df.empty:
+        df = df.rename(columns={"id_kod": "id"})
+    return df
 
 
-# --- Oturum Durumu (Session State) ---
-if "gorev_df" not in st.session_state:
-    df_init = varsayilan_gorevler()
-    df_init["sorumlu"] = "Atanmadı"
-    df_init["son_guncelleyen"] = "-"
-    df_init["not"] = ""
-    df_init["son_ek_dosya"] = ""
-    st.session_state.gorev_df = df_init
+def get_bulgular_df(firma_kod: str | None = None) -> pd.DataFrame:
+    conn = get_conn()
+    if firma_kod:
+        df = pd.read_sql_query(
+            """
+            SELECT * FROM bulgular
+            WHERE firma_kod = ?
+            ORDER BY id DESC
+            """,
+            conn,
+            params=(firma_kod,),
+        )
+    else:
+        df = pd.read_sql_query(
+            "SELECT * FROM bulgular ORDER BY id DESC",
+            conn,
+        )
+    conn.close()
+    return df
 
-if "islem_gecmisi" not in st.session_state:
-    st.session_state.islem_gecmisi = []
 
-if "yonetici_giris_yapildi" not in st.session_state:
-    st.session_state.yonetici_giris_yapildi = False
+def get_log_df(firma_kod: str | None = None) -> pd.DataFrame:
+    conn = get_conn()
+    if firma_kod:
+        df = pd.read_sql_query(
+            """
+            SELECT zaman AS Zaman, firma_kod AS Firma, kullanici AS Kullanıcı,
+                   hedef_id AS Kayıt, islem AS İşlem, detay AS Detay
+            FROM islem_gecmisi
+            WHERE firma_kod = ?
+            ORDER BY id DESC
+            """,
+            conn,
+            params=(firma_kod,),
+        )
+    else:
+        df = pd.read_sql_query(
+            """
+            SELECT zaman AS Zaman, firma_kod AS Firma, kullanici AS Kullanıcı,
+                   hedef_id AS Kayıt, islem AS İşlem, detay AS Detay
+            FROM islem_gecmisi
+            ORDER BY id DESC
+            """,
+            conn,
+        )
+    conn.close()
+    return df
+
+
+init_db()
+
+# --- Oturum Durumu ---
+if "rol" not in st.session_state:
+    st.session_state.rol = "denetci"  # Hızlı test için varsayılan; şifre ile yönetici ekranı korunur
+if "aktif_firma" not in st.session_state:
+    st.session_state.aktif_firma = "firma_a"
+if "denetci_acik" not in st.session_state:
+    st.session_state.denetci_acik = False
 
 # --- Sol Menü ---
 with st.sidebar:
-    st.title("WBSProject")
+    st.title("WBSProject Denetim")
 
-    aktif_kullanici = st.selectbox("Aktif Kullanıcı Profili", EKIP_KULLANICILARI)
-    gorunum = st.radio(
-        "Ekran Seçin",
-        ["Çalışan Ekranı (Görev Kartları)", "Yönetici Ekranı (Rapor & CPM)"],
+    ekran_secimi = st.radio(
+        "Çalışma Alanı",
+        ["Firma / Çalışan Paneli", "Denetçi Paneli (Firma Kartları & CPM)"],
     )
 
     st.divider()
+    firma_kodlari = [f["kod"] for f in VARSAYILAN_FIRMALAR]
+    secilen_firma = st.selectbox(
+        "Aktif Firma / Mükellef",
+        options=firma_kodlari,
+        index=firma_kodlari.index(st.session_state.aktif_firma),
+        format_func=lambda k: f"{k} — {firma_unvan_bul(k)}",
+    )
+    st.session_state.aktif_firma = secilen_firma
+    aktif_donem = firma_donem_bul(secilen_firma)
+    st.caption(f"Aktif Dönem: **{aktif_donem}**")
+
     baslangic_tarihi = st.date_input("Proje Başlangıç Tarihi", value=date(2027, 1, 4))
 
-    if st.session_state.yonetici_giris_yapildi:
-        if st.button("Yönetici Panelini Kilitle"):
-            st.session_state.yonetici_giris_yapildi = False
+    if st.session_state.denetci_acik:
+        if st.button("Denetçi Panelini Kilitle"):
+            st.session_state.denetci_acik = False
             st.rerun()
 
-    if st.button("Varsayılan Görevlere Dön"):
-        df_init = varsayilan_gorevler()
-        df_init["sorumlu"] = "Atanmadı"
-        df_init["son_guncelleyen"] = "-"
-        df_init["not"] = ""
-        df_init["son_ek_dosya"] = ""
-        st.session_state.gorev_df = df_init
-        st.session_state.islem_gecmisi = []
-        st.rerun()
-
-# Her iki ekran için CPM hesabını canlı çalıştır
-try:
-    df_sonuc = cpm_hesapla(st.session_state.gorev_df)
-    ek_bilgi = st.session_state.gorev_df[["id", "sorumlu", "son_guncelleyen", "not", "son_ek_dosya"]]
-    df_sonuc = df_sonuc.merge(ek_bilgi, on="id", how="left")
-except ValueError as hata:
-    st.error(f"Planlama Hatası: {hata}")
-    df_sonuc = pd.DataFrame()
-
 
 # =========================================================
-# 1. ÇALIŞAN EKRANI (GÖREV KARTLARI)
+# 1. FİRMA / ÇALIŞAN PANELİ (KENDİ GÖREVLERİ + DÜŞEN BULGULAR)
 # =========================================================
-if gorunum == "Çalışan Ekranı (Görev Kartları)":
-    st.title("Çalışan Ekranı — Görev Kartları")
-    st.caption(f"Aktif profil: **{aktif_kullanici}** — Yaptığın her değişiklik ve eklediğin dosya adınla kaydedilir.")
+if ekran_secimi == "Firma / Çalışan Paneli":
+    unvan = firma_unvan_bul(secilen_firma)
+    st.title(f"{unvan} — Firma Paneli")
+    st.caption(f"Firma Kodu: `{secilen_firma}` | Dönem: `{aktif_donem}`")
 
-    for idx, row in st.session_state.gorev_df.iterrows():
-        tid = str(row["id"])
-        gorev_adi = str(row["gorev"])
-        mevcut_ilerleme = int(row["ilerleme"])
-        mevcut_sure = int(row["sure"])
-        mevcut_sorumlu = str(row.get("sorumlu", "Atanmadı"))
-        mevcut_guncelleyen = str(row.get("son_guncelleyen", "-"))
-        mevcut_not = str(row.get("not", ""))
-        mevcut_ek = str(row.get("son_ek_dosya", ""))
+    df_tasks = get_tasks_df(secilen_firma, aktif_donem)
+    df_firma_bulgu = get_bulgular_df(secilen_firma)
 
-        kritik_etiket = ""
-        if not df_sonuc.empty:
-            k_durum = df_sonuc.loc[df_sonuc["id"] == tid, "Kritik"].values[0]
-            if k_durum == "EVET":
-                kritik_etiket = " [KRİTİK]"
+    acik_bulgu_sayisi = 0
+    if not df_firma_bulgu.empty:
+        acik_bulgu_sayisi = int((df_firma_bulgu["durum"] != "Kapandı").sum())
 
-        durum_ikonu = "✅" if mevcut_ilerleme == 100 else ("🔄" if mevcut_ilerleme > 0 else "⏳")
-        baslik = f"{durum_ikonu} {tid} — {gorev_adi} (%{mevcut_ilerleme}){kritik_etiket} | Son: {mevcut_guncelleyen}"
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Denetim Adımı", len(df_tasks))
+    m2.metric("Ort. İlerleme", f"%{df_tasks['ilerleme'].mean():.1f}" if not df_tasks.empty else "%0.0")
+    m3.metric("Açık / Bekleyen Bulgu", acik_bulgu_sayisi)
 
-        with st.expander(baslik, expanded=False):
-            with st.form(key=f"form_{tid}"):
-                col1, col2, col3 = st.columns([2, 1, 1])
-                with col1:
-                    yeni_sorumlu = st.text_input("Sorumlu", value=mevcut_sorumlu)
-                with col2:
-                    yeni_sure = st.number_input("Süre (Gün)", min_value=0, value=mevcut_sure, step=1)
-                with col3:
-                    yeni_ilerleme = st.slider("İlerleme (%)", min_value=0, max_value=100, value=mevcut_ilerleme, step=5)
+    sekme_bulgu, sekme_gorev = st.tabs([
+        f"Denetçi Bulguları ({len(df_firma_bulgu)})",
+        f"Görev ve Evrak Kartları ({len(df_tasks)})",
+    ])
 
-                yeni_not = st.text_area("Günlük Not / Gecikme Sebebi", value=mevcut_not, height=80)
-                yuklenen_dosya = st.file_uploader(
-                    "Kanıt / Çıktı Dosyası Yükle (PDF, Excel, CSV, Görsel)",
-                    type=["pdf", "xlsx", "xls", "csv", "png", "jpg", "jpeg"],
-                    key=f"uploader_{tid}",
+    # --- SEKMELİ BULGU EKRANI (DENETÇİDEN DÜŞEN BULGULAR) ---
+    with sekme_bulgu:
+        st.subheader("Denetçiden Firmanıza Düşen Bulgular")
+        if df_firma_bulgu.empty:
+            st.info("Bu firma için henüz açılmış bir denetim bulgusu bulunmuyor.")
+        else:
+            for _, b_row in df_firma_bulgu.iterrows():
+                bid = int(b_row["id"])
+                durum_rozet = "✅" if b_row["durum"] == "Kapandı" else "⚠️"
+                kart_baslik = (
+                    f"{durum_rozet} Bulgu #{bid} — {b_row['baslik']} "
+                    f"[{b_row['oncelik']} | {b_row['durum']} | {b_row['ilgili_adim']}]"
                 )
-                if mevcut_ek and yuklenen_dosya is None:
-                    st.caption(f"Son eklenen dosya: `{mevcut_ek}`")
+                with st.expander(kart_baslik, expanded=(b_row["durum"] != "Kapandı")):
+                    st.write(f"**Dönem:** {b_row['donem']} | **Oluşturulma:** {b_row['olusturma_zamani']}")
+                    st.write(f"**Denetçi Açıklaması:**\n{b_row['aciklama']}")
+                    if b_row["firma_yaniti"]:
+                        st.info(f"**Mevcut Firma Yanıtı:** {b_row['firma_yaniti']}")
+                    if b_row["firma_ek_dosya"]:
+                        st.caption(f"Yüklenen Ek Evrak: `{b_row['firma_ek_dosya']}`")
 
-                mail_at = st.checkbox(
-                    "Bu güncellemeyi (ve varsa dosyayı) yöneticiye e-posta ile bildir",
-                    value=(yuklenen_dosya is not None or yeni_ilerleme == 100 or yeni_sure > mevcut_sure),
-                )
-
-                kaydet = st.form_submit_button("Güncelle ve Kaydet")
-
-                if kaydet:
-                    dosya_adi = yuklenen_dosya.name if yuklenen_dosya is not None else None
-                    dosya_bayt = yuklenen_dosya.getvalue() if yuklenen_dosya is not None else None
-
-                    degisiklikler = []
-                    if yeni_ilerleme != mevcut_ilerleme:
-                        degisiklikler.append(f"İlerleme: %{mevcut_ilerleme} -> %{yeni_ilerleme}")
-                    if yeni_sure != mevcut_sure:
-                        degisiklikler.append(f"Süre: {mevcut_sure}g -> {yeni_sure}g")
-                    if yeni_sorumlu != mevcut_sorumlu:
-                        degisiklikler.append(f"Sorumlu: {mevcut_sorumlu} -> {yeni_sorumlu}")
-                    if yeni_not != mevcut_not:
-                        degisiklikler.append("Not güncellendi")
-                    if dosya_adi:
-                        degisiklikler.append(f"Ek dosya: {dosya_adi}")
-
-                    detay_metin = " | ".join(degisiklikler) if degisiklikler else "Değişiklik olmadan yeniden kaydedildi"
-
-                    st.session_state.gorev_df.at[idx, "sorumlu"] = yeni_sorumlu
-                    st.session_state.gorev_df.at[idx, "sure"] = yeni_sure
-                    st.session_state.gorev_df.at[idx, "ilerleme"] = yeni_ilerleme
-                    st.session_state.gorev_df.at[idx, "not"] = yeni_not
-                    st.session_state.gorev_df.at[idx, "son_guncelleyen"] = aktif_kullanici
-                    if dosya_adi:
-                        st.session_state.gorev_df.at[idx, "son_ek_dosya"] = dosya_adi
-
-                    gecmis_ekle(aktif_kullanici, tid, gorev_adi, "Güncelleme", detay_metin)
-                    st.success(f"{tid} ({aktif_kullanici}) tarafından güncellendi!")
-
-                    if mail_at:
-                        konu = f"[WBSProject] {tid} Güncellendi ({aktif_kullanici}): %{yeni_ilerleme}"
-                        if dosya_adi:
-                            konu += f" (Ek: {dosya_adi})"
-                        icerik = (
-                            f"Merhaba,\n\n"
-                            f"{tid} - {gorev_adi} görev kartında güncelleme yapıldı:\n"
-                            f"- Güncelleyen: {aktif_kullanici}\n"
-                            f"- Sorumlu: {yeni_sorumlu}\n"
-                            f"- Değişiklikler: {detay_metin}\n"
-                            f"- Not: {yeni_not or '-'}\n"
-                            f"- Zaman: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+                    with st.form(key=f"firma_yanit_form_{bid}"):
+                        yeni_yanit = st.text_area(
+                            "Firma Açıklaması / Mutabakat Notu",
+                            value=str(b_row["firma_yaniti"] or ""),
+                            height=80,
                         )
-                        basarili, mesaj = gmail_gonder(konu, icerik, dosya_adi, dosya_bayt)
-                        if basarili:
-                            st.info(mesaj)
-                        else:
-                            st.warning(mesaj)
-                    st.rerun()
+                        yeni_durum = st.selectbox(
+                            "Bulgu Durumu",
+                            options=["Açık", "Mükellef Cevabı Bekleniyor", "İncelenmek Üzere Cevaplandı"],
+                            index=2 if b_row["durum"] == "İncelenmek Üzere Cevaplandı" else 1,
+                        )
+                        ek_evrak = st.file_uploader(
+                            "Açıklamaya Ek Evrak Yükle",
+                            type=["pdf", "xlsx", "xls", "csv", "png", "jpg", "jpeg"],
+                            key=f"bulgu_uploader_{bid}",
+                        )
+                        mail_bildir = st.checkbox("Yanıtı denetçiye e-posta ile bildir", value=True, key=f"b_mail_{bid}")
+                        gonder_btn = st.form_submit_button("Yanıtı Kaydet")
 
-    st.divider()
-    with st.expander("➕ Yeni Görev (WBS Kalemi) Ekle"):
-        with st.form("yeni_gorev_form"):
-            c1, c2, c3, c4 = st.columns([1, 2, 1, 1])
-            with c1:
-                e_id = st.text_input("Görev ID (örn: G6)")
-            with c2:
-                e_ad = st.text_input("Görev Adı")
-            with c3:
-                e_sure = st.number_input("Süre (Gün)", min_value=0, value=2, step=1)
-            with c4:
-                e_oncul = st.text_input("Öncül (örn: G5)")
-            e_sorumlu = st.text_input("Sorumlu Kişi", value=aktif_kullanici)
-            if st.form_submit_button("Listeye Ekle"):
-                if e_id.strip() and e_ad.strip():
-                    yeni_satir = pd.DataFrame([{
-                        "id": e_id.strip(),
-                        "gorev": e_ad.strip(),
-                        "sure": int(e_sure),
-                        "oncul": e_oncul.strip(),
-                        "ilerleme": 0,
-                        "sorumlu": e_sorumlu.strip(),
-                        "son_guncelleyen": aktif_kullanici,
-                        "not": "",
-                        "son_ek_dosya": "",
-                    }])
-                    st.session_state.gorev_df = pd.concat([st.session_state.gorev_df, yeni_satir], ignore_index=True)
-                    gecmis_ekle(
-                        aktif_kullanici,
-                        e_id.strip(),
-                        e_ad.strip(),
-                        "Yeni Görev",
-                        f"Süre: {int(e_sure)}g | Öncül: {e_oncul.strip() or '-'} | Sorumlu: {e_sorumlu.strip()}",
+                        if gonder_btn:
+                            kaydedilen_yol = str(b_row["firma_ek_dosya"] or "")
+                            dosya_adi = None
+                            dosya_bayt = None
+                            if ek_evrak is not None:
+                                kaydedilen_yol = dosya_kaydet(secilen_firma, aktif_donem, ek_evrak)
+                                dosya_adi = ek_evrak.name
+                                dosya_bayt = ek_evrak.getvalue()
+
+                            simdi = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            conn = get_conn()
+                            conn.execute(
+                                """
+                                UPDATE bulgular
+                                SET firma_yaniti = ?, durum = ?, firma_ek_dosya = ?, guncelleme_zamani = ?
+                                WHERE id = ?
+                                """,
+                                (yeni_yanit, yeni_durum, kaydedilen_yol, simdi, bid),
+                            )
+                            conn.commit()
+                            conn.close()
+
+                            log_ekle(
+                                secilen_firma,
+                                unvan,
+                                f"BULGU-#{bid}",
+                                "Firma Yanıtı",
+                                f"Durum: {yeni_durum}" + (f" | Ek: {dosya_adi}" if dosya_adi else ""),
+                            )
+                            st.success(f"Bulgu #{bid} için yanıtınız kaydedildi.")
+
+                            if mail_bildir:
+                                konu = f"[Denetim Bulgu Yanıtı] {unvan} - Bulgu #{bid}: {b_row['baslik']}"
+                                icerik = (
+                                    f"Firma: {unvan} ({secilen_firma})\n"
+                                    f"Dönem: {aktif_donem}\n"
+                                    f"Bulgu #{bid}: {b_row['baslik']}\n"
+                                    f"Yeni Durum: {yeni_durum}\n"
+                                    f"Firma Açıklaması: {yeni_yanit or '-'}\n"
+                                    f"Ek Dosya: {dosya_adi or '-'}\n"
+                                    f"Zaman: {simdi}\n"
+                                )
+                                ok, msg = gmail_gonder(konu, icerik, dosya_adi, dosya_bayt)
+                                st.info(msg) if ok else st.warning(msg)
+                            st.rerun()
+
+    # --- SEKMELİ GÖREV KARTLARI ---
+    with sekme_gorev:
+        st.subheader("Dönem Denetim Adımları ve Veri/Evrak Yükleme")
+        for _, row in df_tasks.iterrows():
+            satir_id = int(row["id_pk"]) if "id_pk" in row else int(row["id"])
+            # SQL sorgusunda sütun adı 'id' (PK) ve 'id' (task_id) çakışmasını önlemek için doğrudan SQLite'tan okuyalım
+        conn = get_conn()
+        task_rows = conn.execute(
+            "SELECT * FROM tasks WHERE firma_kod = ? AND donem = ? ORDER BY id ASC",
+            (secilen_firma, aktif_donem),
+        ).fetchall()
+        conn.close()
+
+        for trow in task_rows:
+            pk_id = int(trow["id"])
+            tid = str(trow["task_id"])
+            g_adi = str(trow["gorev"])
+            m_ilerleme = int(trow["ilerleme"])
+            m_sure = int(trow["sure"])
+            m_sorumlu = str(trow["sorumlu"])
+            m_not = str(trow["not_alani"])
+            m_ek = str(trow["son_ek_dosya"])
+
+            ikon = "✅" if m_ilerleme == 100 else ("🔄" if m_ilerleme > 0 else "⏳")
+            with st.expander(f"{ikon} {tid} — {g_adi} (%{m_ilerleme}) | Sorumlu: {m_sorumlu}", expanded=False):
+                with st.form(key=f"task_form_{pk_id}"):
+                    c1, c2, c3 = st.columns([2, 1, 1])
+                    with c1:
+                        y_sorumlu = st.text_input("Sorumlu", value=m_sorumlu)
+                    with c2:
+                        y_sure = st.number_input("Süre (Gün)", min_value=0, value=m_sure, step=1)
+                    with c3:
+                        y_ilerleme = st.slider("İlerleme (%)", min_value=0, max_value=100, value=m_ilerleme, step=5)
+
+                    y_not = st.text_area("Not / Açıklama", value=m_not, height=70)
+                    y_dosya = st.file_uploader(
+                        "Veri / Evrak Dosyası Yükle (Mizan, Excel, PDF, CSV, Görsel)",
+                        type=["pdf", "xlsx", "xls", "csv", "png", "jpg", "jpeg", "xml"],
+                        key=f"task_up_{pk_id}",
                     )
-                    st.success(f"{e_id} eklendi!")
-                    st.rerun()
-                else:
-                    st.error("Görev ID ve Görev Adı boş bırakılamaz.")
+                    if m_ek and y_dosya is None:
+                        st.caption(f"Kayıtlı Son Dosya: `{m_ek}`")
 
-    if st.session_state.islem_gecmisi:
-        st.subheader("Son İşlem Geçmişi")
-        st.dataframe(pd.DataFrame(st.session_state.islem_gecmisi[:8]), use_container_width=True, hide_index=True)
+                    mail_at = st.checkbox(
+                        "Güncellemeyi ve varsa dosyayı denetçiye mail at",
+                        value=(y_dosya is not None or y_ilerleme == 100),
+                        key=f"t_mail_{pk_id}",
+                    )
+                    kaydet_btn = st.form_submit_button("Güncelle ve Kaydet")
+
+                    if kaydet_btn:
+                        kayit_yolu = m_ek
+                        dosya_adi = None
+                        dosya_bayt = None
+                        if y_dosya is not None:
+                            kayit_yolu = dosya_kaydet(secilen_firma, aktif_donem, y_dosya)
+                            dosya_adi = y_dosya.name
+                            dosya_bayt = y_dosya.getvalue()
+
+                        conn = get_conn()
+                        conn.execute(
+                            """
+                            UPDATE tasks
+                            SET sorumlu = ?, sure = ?, ilerleme = ?, not_alani = ?,
+                                son_guncelleyen = ?, son_ek_dosya = ?
+                            WHERE id = ?
+                            """,
+                            (y_sorumlu, int(y_sure), int(y_ilerleme), y_not, unvan, kayit_yolu, pk_id),
+                        )
+                        conn.commit()
+                        conn.close()
+
+                        detay = f"İlerleme: %{y_ilerleme} | Süre: {int(y_sure)}g"
+                        if dosya_adi:
+                            detay += f" | Dosya: {dosya_adi}"
+                        log_ekle(secilen_firma, unvan, tid, "Görev Güncelleme", detay)
+                        st.success(f"{tid} kaydedildi.")
+
+                        if mail_at:
+                            konu = f"[Denetim Veri/Görev] {unvan} ({aktif_donem}) - {tid}: %{y_ilerleme}"
+                            icerik = (
+                                f"Firma: {unvan} ({secilen_firma})\n"
+                                f"Dönem: {aktif_donem}\n"
+                                f"Görev: {tid} - {g_adi}\n"
+                                f"İlerleme: %{y_ilerleme} | Süre: {int(y_sure)} gün\n"
+                                f"Sorumlu: {y_sorumlu}\n"
+                                f"Not: {y_not or '-'}\n"
+                                f"Kaydedilen Dosya: {kayit_yolu or '-'}\n"
+                            )
+                            ok, msg = gmail_gonder(konu, icerik, dosya_adi, dosya_bayt)
+                            st.info(msg) if ok else st.warning(msg)
+                        st.rerun()
 
 
 # =========================================================
-# 2. YÖNETİCİ EKRANI (ŞİFRELİ RAPOR & CPM)
+# 2. DENETÇİ PANELİ (FİRMA KARTLARI + BULGU AÇMA + CPM)
 # =========================================================
 else:
-    st.title("Yönetici Ekranı — Proje Özeti ve Kritik Yol (CPM)")
+    st.title("Denetçi Paneli — Firma Kartları, Bulgular ve CPM")
 
     yonetici_sifresi = str(st.secrets.get("ADMIN_PASSWORD", "1234"))
-    if not st.session_state.yonetici_giris_yapildi:
-        st.warning("Yönetici rapor ekranına erişmek için şifre girin.")
-        girilen_sifre = st.text_input("Yönetici Şifresi", type="password", key="admin_pass_input")
-        if st.button("Yönetici Panelini Aç"):
-            if girilen_sifre == yonetici_sifresi:
-                st.session_state.yonetici_giris_yapildi = True
+    if not st.session_state.denetci_acik:
+        st.warning("Denetçi paneline erişmek için yönetici şifresini girin.")
+        girilen = st.text_input("Yönetici Şifresi", type="password", key="denetci_sifre_input")
+        if st.button("Denetçi Panelini Aç"):
+            if girilen == yonetici_sifresi:
+                st.session_state.denetci_acik = True
                 st.rerun()
             else:
-                st.error("Hatalı yönetici şifresi.")
+                st.error("Hatalı şifre.")
         st.stop()
 
-    if df_sonuc.empty:
-        st.stop()
+    # --- FİRMA KARTLARI (GÜNCEL VERİ VE BULGU ÖZETİ) ---
+    st.subheader("Firma Kartları (Gelen Veriler & Açık Bulgular)")
+    tum_bulgular = get_bulgular_df()
+    kart_sutunlar = st.columns(len(VARSAYILAN_FIRMALAR))
 
-    toplam_gun = int(df_sonuc["EF"].max())
-    kritik_zincir = " -> ".join(df_sonuc.loc[df_sonuc["Kritik"] == "EVET", "id"].tolist())
-    kritik_adet = int((df_sonuc["Kritik"] == "EVET").sum())
-    ort_ilerleme = float(df_sonuc["ilerleme"].mean())
+    for idx, f_info in enumerate(VARSAYILAN_FIRMALAR):
+        fk = f_info["kod"]
+        fu = f_info["unvan"]
+        fd = f_info["donem"]
+        f_tasks = get_tasks_df(fk, fd)
+        f_bulgular = tum_bulgular[tum_bulgular["firma_kod"] == fk] if not tum_bulgular.empty else pd.DataFrame()
+        acik_say = int((f_bulgular["durum"] != "Kapandı").sum()) if not f_bulgular.empty else 0
+        dosyali_adim = int((f_tasks["son_ek_dosya"].fillna("") != "").sum()) if not f_tasks.empty else 0
+        ort_il = float(f_tasks["ilerleme"].mean()) if not f_tasks.empty else 0.0
 
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Toplam Süre", f"{toplam_gun} Gün")
-    k2.metric("Kritik Görev", f"{kritik_adet} / {len(df_sonuc)}")
-    k3.metric("Ortalama İlerleme", f"%{ort_ilerleme:.1f}")
-    k4.metric("Kritik Yol", kritik_zincir if kritik_zincir else "-")
-
-    st.subheader("Gantt Zaman Çizelgesi")
-    ts_baslangic = pd.Timestamp(baslangic_tarihi)
-    fig = px.timeline(
-        df_sonuc,
-        x_start=ts_baslangic + pd.to_timedelta(df_sonuc["ES"], unit="D"),
-        x_end=ts_baslangic + pd.to_timedelta(df_sonuc["EF"], unit="D"),
-        y="gorev",
-        color="Kritik",
-        color_discrete_map={"EVET": "#d93025", "HAYIR": "#1a73e8"},
-        hover_data=["id", "sorumlu", "son_guncelleyen", "sure", "oncul", "ES", "EF", "Esneklik", "ilerleme", "son_ek_dosya"],
-    )
-    fig.update_yaxes(autorange="reversed")
-    fig.update_layout(height=360, margin=dict(l=10, r=10, t=30, b=10))
-    st.plotly_chart(fig, use_container_width=True)
-
-    st.subheader("Detaylı CPM Tablosu")
-    st.dataframe(df_sonuc, use_container_width=True, hide_index=True)
-
-    col_a, col_b = st.columns(2)
-    with col_a:
-        csv_cikti = df_sonuc.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            label="CPM Raporunu CSV İndir",
-            data=csv_cikti,
-            file_name="wbsproject_yonetici_raporu.csv",
-            mime="text/csv",
-        )
-    with col_b:
-        if st.button("Güncel Özeti Yönetici Mailine Gönder"):
-            konu = f"[WBSProject] Proje Durum Özeti — Ort. İlerleme %{ort_ilerleme:.1f}"
-            satir_metni = "\n".join([
-                f"- {r['id']} {r['gorev']} | %{r['ilerleme']:.0f} | Süre: {r['sure']}g | Kritik: {r['Kritik']} | Sorumlu: {r['sorumlu']} | Son: {r['son_guncelleyen']}"
-                for _, r in df_sonuc.iterrows()
-            ])
-            icerik = (
-                f"WBSProject Güncel Yönetici Özeti\n\n"
-                f"Toplam Süre: {toplam_gun} Gün\n"
-                f"Kritik Yol: {kritik_zincir}\n"
-                f"Ortalama İlerleme: %{ort_ilerleme:.1f}\n\n"
-                f"Görevler:\n{satir_metni}\n"
-            )
-            basarili, mesaj = gmail_gonder(konu, icerik)
-            if basarili:
-                st.success(mesaj)
-            else:
-                st.warning(mesaj)
+        with kart_sutunlar[idx]:
+            with st.container(border=True):
+                st.markdown(f"### {fu}")
+                st.caption(f"Kod: `{fk}` | Dönem: `{fd}`")
+                st.metric("Açık Bulgu", acik_say)
+                st.write(f"**İlerleme:** %{ort_il:.1f} | **Dosyalı Adım:** {dosyali_adim}/{len(f_tasks)}")
+                if st.button("Bu Firmayı İncele", key=f"sec_firma_{fk}"):
+                    st.session_state.aktif_firma = fk
+                    st.rerun()
 
     st.divider()
-    st.subheader("İşlem Geçmişi (Kim, Ne Zaman, Neyi Değiştirdi?)")
-    if st.session_state.islem_gecmisi:
-        df_gecmis = pd.DataFrame(st.session_state.islem_gecmisi)
-        st.dataframe(df_gecmis, use_container_width=True, hide_index=True)
-        gecmis_csv = df_gecmis.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            label="İşlem Geçmişini CSV İndir",
-            data=gecmis_csv,
-            file_name="wbsproject_islem_gecmisi.csv",
-            mime="text/csv",
-        )
+
+    # --- SEÇİLİ FİRMA İÇİN BULGU OLUŞTURMA VE YÖNETME ---
+    sec_unvan = firma_unvan_bul(secilen_firma)
+    sec_donem = firma_donem_bul(secilen_firma)
+    st.subheader(f"Denetim Bulguları — {sec_unvan} ({sec_donem})")
+
+    col_yeni, col_liste = st.columns([1, 1.4])
+
+    with col_yeni:
+        st.markdown("#### Yeni Bulgu Yaz (Firmanın Paneline Düşer)")
+        with st.form("yeni_bulgu_form"):
+            b_baslik = st.text_input("Bulgu Başlığı (örn: 191 İndirilecek KDV Mutabakat Farkı)")
+            b_adim = st.text_input("İlgili Dönem / Denetim Adımı", value=f"{sec_donem} - KDV / Mizan Kontrolü")
+            b_oncelik = st.selectbox("Öncelik", ["Yüksek", "Orta", "Düşük"])
+            b_durum = st.selectbox("Başlangıç Durumu", ["Açık", "Mükellef Cevabı Bekleniyor"])
+            b_aciklama = st.text_area("Bulgu Detayı ve İstenen Açıklama / Evrak", height=110)
+            b_mail = st.checkbox("Bulguyu e-posta ile de kaydet/gönder", value=False)
+            ekle_btn = st.form_submit_button("Bulguyu Oluştur ve Firmaya Gönder")
+
+            if ekle_btn:
+                if b_baslik.strip() and b_aciklama.strip():
+                    simdi = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    conn = get_conn()
+                    conn.execute(
+                        """
+                        INSERT INTO bulgular (
+                            firma_kod, donem, baslik, ilgili_adim, oncelik,
+                            aciklama, durum, olusturan, olusturma_zamani, guncelleme_zamani
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            secilen_firma,
+                            sec_donem,
+                            b_baslik.strip(),
+                            b_adim.strip(),
+                            b_oncelik,
+                            b_aciklama.strip(),
+                            b_durum,
+                            "Denetçi",
+                            simdi,
+                            simdi,
+                        ),
+                    )
+                    conn.commit()
+                    conn.close()
+
+                    log_ekle(
+                        secilen_firma,
+                        "Denetçi",
+                        b_baslik.strip(),
+                        "Yeni Bulgu",
+                        f"Öncelik: {b_oncelik} | Durum: {b_durum}",
+                    )
+                    st.success("Bulgu kaydedildi ve ilgili firmanın paneline düştü.")
+
+                    if b_mail:
+                        konu = f"[Yeni Denetim Bulgusu] {sec_unvan} - {b_baslik.strip()}"
+                        icerik = (
+                            f"Firma: {sec_unvan} ({secilen_firma})\n"
+                            f"Dönem: {sec_donem}\n"
+                            f"Adım: {b_adim.strip()}\n"
+                            f"Öncelik: {b_oncelik} | Durum: {b_durum}\n"
+                            f"Açıklama: {b_aciklama.strip()}\n"
+                        )
+                        ok, msg = gmail_gonder(konu, icerik)
+                        st.info(msg) if ok else st.warning(msg)
+                    st.rerun()
+                else:
+                    st.error("Bulgu başlığı ve açıklaması boş bırakılamaz.")
+
+    with col_liste:
+        st.markdown("#### Firmaya Açılan Bulgular ve Yanıtları")
+        f_bulgu_df = get_bulgular_df(secilen_firma)
+        if f_bulgu_df.empty:
+            st.info("Bu firmada henüz bulgu yok.")
+        else:
+            for _, brow in f_bulgu_df.iterrows():
+                bid = int(brow["id"])
+                with st.expander(f"#{bid} — {brow['baslik']} [{brow['durum']} | {brow['oncelik']}]", expanded=True):
+                    st.write(f"**Adım:** {brow['ilgili_adim']} | **Güncelleme:** {brow['guncelleme_zamani']}")
+                    st.write(f"**Bulgu:** {brow['aciklama']}")
+                    st.write(f"**Firma Yanıtı:** {brow['firma_yaniti'] or '_Henüz yanıt verilmedi_'}")
+                    if brow["firma_ek_dosya"]:
+                        st.caption(f"Firma Ek Dosyası: `{brow['firma_ek_dosya']}`")
+
+                    durum_secenekleri = ["Açık", "Mükellef Cevabı Bekleniyor", "İncelenmek Üzere Cevaplandı", "Kapandı"]
+                    mevcut_idx = durum_secenekleri.index(brow["durum"]) if brow["durum"] in durum_secenekleri else 0
+                    yeni_d = st.selectbox(
+                        "Durumu Güncelle",
+                        options=durum_secenekleri,
+                        index=mevcut_idx,
+                        key=f"admin_durum_{bid}",
+                    )
+                    if st.button("Durumu Kaydet", key=f"admin_durum_btn_{bid}"):
+                        simdi = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        conn = get_conn()
+                        conn.execute(
+                            "UPDATE bulgular SET durum = ?, guncelleme_zamani = ? WHERE id = ?",
+                            (yeni_d, simdi, bid),
+                        )
+                        conn.commit()
+                        conn.close()
+                        log_ekle(secilen_firma, "Denetçi", f"BULGU-#{bid}", "Durum Güncelleme", f"Yeni durum: {yeni_d}")
+                        st.rerun()
+
+    st.divider()
+
+    # --- CPM VE GANTT RAPORU ---
+    st.subheader(f"Kritik Yol (CPM) ve Gantt — {sec_unvan} ({sec_donem})")
+    df_t = get_tasks_df(secilen_firma, sec_donem)
+    if not df_t.empty:
+        try:
+            df_cpm = cpm_hesapla(df_t[["id", "gorev", "sure", "oncul", "ilerleme"]])
+            df_cpm = df_cpm.merge(
+                df_t[["id", "sorumlu", "son_guncelleyen", "not_alani", "son_ek_dosya"]],
+                on="id",
+                how="left",
+            )
+            toplam_gun = int(df_cpm["EF"].max())
+            kritik_zincir = " -> ".join(df_cpm.loc[df_cpm["Kritik"] == "EVET", "id"].tolist())
+            k1, k2, k3 = st.columns(3)
+            k1.metric("Toplam Süre", f"{toplam_gun} Gün")
+            k2.metric("Kritik Yol", kritik_zincir if kritik_zincir else "-")
+            k3.metric("Ortalama İlerleme", f"%{df_cpm['ilerleme'].mean():.1f}")
+
+            ts_bas = pd.Timestamp(baslangic_tarihi)
+            fig = px.timeline(
+                df_cpm,
+                x_start=ts_bas + pd.to_timedelta(df_cpm["ES"], unit="D"),
+                x_end=ts_bas + pd.to_timedelta(df_cpm["EF"], unit="D"),
+                y="gorev",
+                color="Kritik",
+                color_discrete_map={"EVET": "#d93025", "HAYIR": "#1a73e8"},
+                hover_data=["id", "sorumlu", "sure", "oncul", "ES", "EF", "Esneklik", "ilerleme", "son_ek_dosya"],
+            )
+            fig.update_yaxes(autorange="reversed")
+            fig.update_layout(height=320, margin=dict(l=10, r=10, t=25, b=10))
+            st.plotly_chart(fig, use_container_width=True)
+            st.dataframe(df_cpm, use_container_width=True, hide_index=True)
+        except ValueError as err:
+            st.error(f"CPM Hatası: {err}")
+
+    st.divider()
+    st.subheader("İşlem Geçmişi (Audit Trail)")
+    df_logs = get_log_df(secilen_firma)
+    if not df_logs.empty:
+        st.dataframe(df_logs, use_container_width=True, hide_index=True)
     else:
-        st.info("Henüz kaydedilmiş bir güncelleme veya değişiklik yok.")
+        st.info("Bu firma için henüz işlem kaydı yok.")
