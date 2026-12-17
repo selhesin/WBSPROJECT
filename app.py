@@ -12,7 +12,7 @@ import plotly.express as px
 import streamlit as st
 from cpm_engine import cpm_hesapla, varsayilan_gorevler
 
-st.set_page_config(page_title="WBSProject - Denetim & Bulgu Masası", layout="wide")
+st.set_page_config(page_title="WBSProject - Denetim & Veri Portalı", layout="wide")
 
 DB_PATH = "denetim_sistemi.db"
 UPLOAD_DIR = "yuklenen_evraklar"
@@ -23,6 +23,34 @@ VARSAYILAN_FIRMALAR = [
     {"kod": "firma_b", "unvan": "Beta İmalat ve Tic. Ltd.", "donem": "2026-11"},
     {"kod": "firma_c", "unvan": "Gamma Dış Ticaret A.Ş.", "donem": "2026-Q4"},
 ]
+
+VARSAYILAN_KULLANICILAR = {
+    "firma_a": {"sifre": "sifreA123", "firma_kod": "firma_a"},
+    "firma_b": {"sifre": "sifreB456", "firma_kod": "firma_b"},
+    "firma_c": {"sifre": "sifreC789", "firma_kod": "firma_c"},
+}
+
+
+def kullanicilari_getir() -> dict[str, dict[str, str]]:
+    try:
+        secret_users = st.secrets.get("USERS", {})
+        if secret_users:
+            sonuc = {}
+            for k_adi, val in secret_users.items():
+                if isinstance(val, dict):
+                    sonuc[str(k_adi)] = {
+                        "sifre": str(val.get("password", "")),
+                        "firma_kod": str(val.get("firma_kod", k_adi)),
+                    }
+                else:
+                    sonuc[str(k_adi)] = {
+                        "sifre": str(val),
+                        "firma_kod": str(k_adi),
+                    }
+            return sonuc
+    except Exception:
+        pass
+    return VARSAYILAN_KULLANICILAR
 
 
 def get_conn():
@@ -270,46 +298,80 @@ def get_log_df(firma_kod: str | None = None) -> pd.DataFrame:
 init_db()
 
 # --- Oturum Durumu ---
+if "oturum_rol" not in st.session_state:
+    st.session_state.oturum_rol = None  # None | "admin" | "firma"
+if "oturum_kullanici" not in st.session_state:
+    st.session_state.oturum_kullanici = None
 if "aktif_firma" not in st.session_state:
     st.session_state.aktif_firma = "firma_a"
-if "denetci_acik" not in st.session_state:
-    st.session_state.denetci_acik = False
+
+# --- Giriş Kapısı ---
+if st.session_state.oturum_rol is None:
+    st.title("WBSProject — Denetim ve Veri Giriş Portalı")
+    st.caption("Yönetici veya firma kullanıcı adı ve şifrenizle giriş yapın.")
+
+    with st.form("portal_giris_formu"):
+        k_adi = st.text_input("Kullanıcı Adı").strip()
+        sifre = st.text_input("Şifre", type="password")
+        giris_btn = st.form_submit_button("Giriş Yap")
+
+        if giris_btn:
+            admin_sifre = str(st.secrets.get("ADMIN_PASSWORD", "1234"))
+            kullanicilar = kullanicilari_getir()
+
+            if k_adi == "admin" and sifre == admin_sifre:
+                st.session_state.oturum_rol = "admin"
+                st.session_state.oturum_kullanici = "admin"
+                st.rerun()
+            elif k_adi in kullanicilar and sifre == kullanicilar[k_adi]["sifre"]:
+                st.session_state.oturum_rol = "firma"
+                st.session_state.oturum_kullanici = k_adi
+                st.session_state.aktif_firma = kullanicilar[k_adi]["firma_kod"]
+                st.rerun()
+            else:
+                st.error("Kullanıcı adı veya şifre hatalı.")
+    st.stop()
+
 
 # --- Sol Menü ---
 with st.sidebar:
     st.title("WBSProject Denetim")
+    st.caption(f"Kullanıcı: `{st.session_state.oturum_kullanici}`")
 
-    ekran_secimi = st.radio(
-        "Çalışma Alanı",
-        ["Firma / Çalışan Paneli", "Denetçi Paneli (Firma Kartları & CPM)"],
-    )
+    if st.session_state.oturum_rol == "admin":
+        firma_kodlari = [f["kod"] for f in VARSAYILAN_FIRMALAR]
+        secilen_firma = st.selectbox(
+            "Aktif Firma / Mükellef",
+            options=firma_kodlari,
+            index=firma_kodlari.index(st.session_state.aktif_firma)
+            if st.session_state.aktif_firma in firma_kodlari
+            else 0,
+            format_func=lambda k: f"{k} — {firma_unvan_bul(k)}",
+        )
+        st.session_state.aktif_firma = secilen_firma
+        aktif_donem = firma_donem_bul(secilen_firma)
+        st.caption(f"Aktif Dönem: **{aktif_donem}**")
+        baslangic_tarihi = st.date_input("Proje Başlangıç Tarihi", value=date(2027, 1, 4))
+    else:
+        secilen_firma = st.session_state.aktif_firma
+        aktif_donem = firma_donem_bul(secilen_firma)
+        st.caption(f"Firma: **{firma_unvan_bul(secilen_firma)}**")
+        st.caption(f"Dönem: **{aktif_donem}**")
+        baslangic_tarihi = date(2027, 1, 4)
 
     st.divider()
-    firma_kodlari = [f["kod"] for f in VARSAYILAN_FIRMALAR]
-    secilen_firma = st.selectbox(
-        "Aktif Firma / Mükellef",
-        options=firma_kodlari,
-        index=firma_kodlari.index(st.session_state.aktif_firma),
-        format_func=lambda k: f"{k} — {firma_unvan_bul(k)}",
-    )
-    st.session_state.aktif_firma = secilen_firma
-    aktif_donem = firma_donem_bul(secilen_firma)
-    st.caption(f"Aktif Dönem: **{aktif_donem}**")
-
-    baslangic_tarihi = st.date_input("Proje Başlangıç Tarihi", value=date(2027, 1, 4))
-
-    if st.session_state.denetci_acik:
-        if st.button("Denetçi Panelini Kilitle"):
-            st.session_state.denetci_acik = False
-            st.rerun()
+    if st.button("Çıkış Yap"):
+        st.session_state.oturum_rol = None
+        st.session_state.oturum_kullanici = None
+        st.rerun()
 
 
 # =========================================================
-# 1. FİRMA / ÇALIŞAN PANELİ (KENDİ GÖREVLERİ + DÜŞEN BULGULAR)
+# 1. FİRMA EKRANI (SADECE KENDİ VERİ YÜKLEME + BULGULARI)
 # =========================================================
-if ekran_secimi == "Firma / Çalışan Paneli":
+if st.session_state.oturum_rol == "firma":
     unvan = firma_unvan_bul(secilen_firma)
-    st.title(f"{unvan} — Firma Paneli")
+    st.title(f"{unvan} — Veri Yükleme & Bulgu Ekranı")
     st.caption(f"Firma Kodu: `{secilen_firma}` | Dönem: `{aktif_donem}`")
 
     df_tasks = get_tasks_df(secilen_firma, aktif_donem)
@@ -326,7 +388,7 @@ if ekran_secimi == "Firma / Çalışan Paneli":
 
     sekme_bulgu, sekme_gorev = st.tabs([
         f"Denetçi Bulguları ({len(df_firma_bulgu)})",
-        f"Görev ve Evrak Kartları ({len(df_tasks)})",
+        f"Veri & Evrak Yükleme ({len(df_tasks)})",
     ])
 
     with sekme_bulgu:
@@ -415,7 +477,7 @@ if ekran_secimi == "Firma / Çalışan Paneli":
                             st.rerun()
 
     with sekme_gorev:
-        st.subheader("Dönem Denetim Adımları ve Veri/Evrak Yükleme")
+        st.subheader("Dönem Veri ve Evrak Yükleme")
         conn = get_conn()
         task_rows = conn.execute(
             "SELECT * FROM tasks WHERE firma_kod = ? AND donem = ? ORDER BY id ASC",
@@ -446,7 +508,7 @@ if ekran_secimi == "Firma / Çalışan Paneli":
 
                     y_not = st.text_area("Not / Açıklama", value=m_not, height=70)
                     y_dosya = st.file_uploader(
-                        "Veri / Evrak Dosyası Yükle (Mizan, Excel, PDF, CSV, Görsel)",
+                        "Veri / Evrak Dosyası Yükle (Mizan, Excel, PDF, CSV, XML, Görsel)",
                         type=["pdf", "xlsx", "xls", "csv", "png", "jpg", "jpeg", "xml"],
                         key=f"task_up_{pk_id}",
                     )
@@ -485,7 +547,7 @@ if ekran_secimi == "Firma / Çalışan Paneli":
                         detay = f"İlerleme: %{y_ilerleme} | Süre: {int(y_sure)}g"
                         if dosya_adi:
                             detay += f" | Dosya: {dosya_adi}"
-                        log_ekle(secilen_firma, unvan, tid, "Görev Güncelleme", detay)
+                        log_ekle(secilen_firma, unvan, tid, "Görev / Evrak Güncelleme", detay)
                         st.success(f"{tid} kaydedildi.")
 
                         if mail_at:
@@ -505,23 +567,10 @@ if ekran_secimi == "Firma / Çalışan Paneli":
 
 
 # =========================================================
-# 2. DENETÇİ PANELİ (3 AYRI SEKME: KART/BULGU, CPM, ARŞİV/LOG)
+# 2. YÖNETİCİ / DENETÇİ PANELİ (3 AYRI SEKME)
 # =========================================================
 else:
     st.title("Denetçi Paneli — Yönetim ve Denetim Masası")
-
-    yonetici_sifresi = str(st.secrets.get("ADMIN_PASSWORD", "1234"))
-    if not st.session_state.denetci_acik:
-        st.warning("Denetçi paneline erişmek için yönetici şifresini girin.")
-        girilen = st.text_input("Yönetici Şifresi", type="password", key="denetci_sifre_input")
-        if st.button("Denetçi Panelini Aç"):
-            if girilen == yonetici_sifresi:
-                st.session_state.denetci_acik = True
-                st.rerun()
-            else:
-                st.error("Hatalı şifre.")
-        st.stop()
-
     sec_unvan = firma_unvan_bul(secilen_firma)
     sec_donem = firma_donem_bul(secilen_firma)
 
@@ -531,7 +580,6 @@ else:
         "3. Evraklar & İşlem Geçmişi",
     ])
 
-    # --- PANEL 1: FİRMA KARTLARI & BULGULAR ---
     with panel1:
         st.subheader("Firma Kartları (Gelen Veriler & Açık Bulgular)")
         tum_bulgular = get_bulgular_df()
@@ -658,7 +706,6 @@ else:
                             log_ekle(secilen_firma, "Denetçi", f"BULGU-#{bid}", "Durum Güncelleme", f"Yeni durum: {yeni_d}")
                             st.rerun()
 
-    # --- PANEL 2: KRİTİK YOL (CPM) & GANTT ---
     with panel2:
         st.subheader(f"Kritik Yol (CPM) ve Gantt — {sec_unvan} ({sec_donem})")
         df_t = get_tasks_df(secilen_firma, sec_donem)
@@ -696,7 +743,6 @@ else:
         else:
             st.info("Bu firma/dönem için görev kaydı bulunamadı.")
 
-    # --- PANEL 3: EVRAKLAR & İŞLEM GEÇMİŞİ ---
     with panel3:
         st.subheader(f"Evrak Arşivi ve İşlem Geçmişi — {sec_unvan} ({sec_donem})")
         df_t_evrak = get_tasks_df(secilen_firma, sec_donem)
